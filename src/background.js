@@ -120,6 +120,7 @@ async function loginAccount({ url, email, password, totpCode }) {
     }
 
     await addAccount(account)
+    clearMatchCache()
 
     // Case 1 (most common): the login password also derives the vault key,
     // so unlock immediately. If it's wrong (separate vault password), the
@@ -169,6 +170,7 @@ async function removeAccountAndLogout(accountId) {
         }
     }
     await removeAccount(accountId)
+    clearMatchCache()
     return { status: 'ok' }
 }
 
@@ -183,6 +185,50 @@ async function listAccounts() {
     }))
 }
 
+// One page load asks for the same hostname several times (toolbar badge on
+// tab load/activation, the content script in every frame, hash-route
+// navigations in SPAs like Proxmox). Cache per hostname for a short while,
+// and share in-flight lookups, so that's one round of requests instead of many.
+const MATCH_CACHE_TTL_MS = 30_000
+const matchCache = new Map() // hostname -> { at, promise }
+
+function clearMatchCache() {
+    matchCache.clear()
+}
+
+/** Query every account for credentials related to `hostname`. */
+async function lookupMatches(hostname) {
+    const accounts = await getAccounts()
+    const candidates = domainCandidates(hostname)
+    let failed = false
+
+    const perAccount = await Promise.all(
+        accounts.map(async (account) => {
+            const lists = await Promise.all(
+                candidates.map((domain) =>
+                    api.searchCredentials(account.url, account.token, { domain }).catch(() => {
+                        // skip this account/candidate on error (e.g. expired token, offline)
+                        failed = true
+                        return []
+                    }),
+                ),
+            )
+
+            const seen = new Set()
+            const credentials = []
+            for (const c of lists.flat()) {
+                if (!seen.has(c.id) && extractHostnames(c.url).some((h) => isRelatedDomain(hostname, h))) {
+                    seen.add(c.id)
+                    credentials.push(c)
+                }
+            }
+            return { account, credentials }
+        }),
+    )
+
+    return { perAccount, failed }
+}
+
 /**
  * Find credentials across all configured accounts matching the given page URL.
  */
@@ -194,43 +240,32 @@ async function getMatchesForUrl(url) {
         return []
     }
 
-    const accounts = await getAccounts()
-    const unlocked = await getUnlockedKeys()
-    const candidates = domainCandidates(hostname)
-
-    const results = []
-    for (const account of accounts) {
-        const seen = new Set()
-        const credentials = []
-
-        for (const domain of candidates) {
-            try {
-                const found = await api.searchCredentials(account.url, account.token, { domain })
-                for (const c of found) {
-                    if (
-                        !seen.has(c.id) &&
-                        extractHostnames(c.url).some((h) => isRelatedDomain(hostname, h))
-                    ) {
-                        seen.add(c.id)
-                        credentials.push(c)
-                    }
-                }
-            } catch {
-                // skip this account/candidate on error (e.g. expired token, offline)
+    let entry = matchCache.get(hostname)
+    if (!entry || Date.now() - entry.at > MATCH_CACHE_TTL_MS) {
+        entry = { at: Date.now(), promise: lookupMatches(hostname) }
+        matchCache.set(hostname, entry)
+        const thisEntry = entry
+        // Don't keep a result that is missing data because a request failed.
+        const evict = () => {
+            if (matchCache.get(hostname) === thisEntry) {
+                matchCache.delete(hostname)
             }
         }
-
-        if (credentials.length > 0) {
-            results.push({
-                accountId: account.id,
-                label: `${account.email} — ${new URL(account.url).hostname}`,
-                locked: !unlocked[account.id],
-                credentials,
-            })
-        }
+        entry.promise.then(({ failed }) => failed && evict(), evict)
     }
 
-    return results
+    const { perAccount } = await entry.promise
+    // Lock state is read fresh on every call; it isn't part of the cache.
+    const unlocked = await getUnlockedKeys()
+
+    return perAccount
+        .filter(({ credentials }) => credentials.length > 0)
+        .map(({ account, credentials }) => ({
+            accountId: account.id,
+            label: `${account.email} — ${new URL(account.url).hostname}`,
+            locked: !unlocked[account.id],
+            credentials,
+        }))
 }
 
 /**

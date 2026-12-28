@@ -14,8 +14,24 @@ function isTextLikeInput(el) {
     return TEXT_LIKE_TYPES.has(type)
 }
 
+/**
+ * Whether the user can actually see the field. offsetParent alone only catches
+ * display:none; pages like noVNC (Proxmox console) keep their login dialog in
+ * the DOM hidden with visibility:hidden + opacity:0.
+ */
 function isVisible(el) {
-    return el.offsetParent !== null
+    if (!el.isConnected) {
+        return false
+    }
+    if (typeof el.checkVisibility === 'function') {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+            return false
+        }
+    } else if (el.offsetParent === null) {
+        return false
+    }
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
 }
 
 function findUsernameField(passwordInput) {
@@ -193,6 +209,9 @@ function ensureOverlay() {
             box-sizing: border-box;
             width: 100%;
         }
+        .unlock-form input.masked {
+            -webkit-text-security: disc;
+        }
         .unlock-error {
             color: #dc2626;
             font-size: 12px;
@@ -217,12 +236,12 @@ function ensureOverlay() {
         .unlock-actions button:hover {
             background: #eff6ff;
         }
-        .unlock-actions button[type="submit"] {
+        .unlock-actions button.primary {
             background: #2563eb;
             border-color: #2563eb;
             color: #fff;
         }
-        .unlock-actions button[type="submit"]:hover {
+        .unlock-actions button.primary:hover {
             background: #1d4ed8;
         }
 
@@ -268,12 +287,12 @@ function ensureOverlay() {
             .unlock-actions button:hover {
                 background: #3f3f46;
             }
-            .unlock-actions button[type="submit"] {
+            .unlock-actions button.primary {
                 background: #2563eb;
                 border-color: #2563eb;
                 color: #fff;
             }
-            .unlock-actions button[type="submit"]:hover {
+            .unlock-actions button.primary:hover {
                 background: #1d4ed8;
             }
         }
@@ -284,16 +303,27 @@ function ensureOverlay() {
     return overlayRoot
 }
 
+function setStyle(el, prop, value) {
+    if (el.style[prop] !== value) {
+        el.style[prop] = value
+    }
+}
+
 function positionIcon(field, icon) {
     const rect = field.getBoundingClientRect()
-    icon.style.top = `${rect.top + (rect.height - 22) / 2}px`
-    icon.style.left = `${rect.right - 26}px`
+    setStyle(icon, 'top', `${rect.top + (rect.height - 22) / 2}px`)
+    setStyle(icon, 'left', `${rect.right - 26}px`)
 }
 
 function repositionAll() {
     for (const [field, { icon }] of icons) {
-        if (isVisible(field)) {
+        const visible = isVisible(field)
+        if (visible) {
             positionIcon(field, icon)
+        }
+        setStyle(icon, 'display', visible ? '' : 'none')
+        if (!visible && dropdown?.anchorIcon === icon) {
+            closeDropdown()
         }
     }
     if (dropdown) {
@@ -303,8 +333,29 @@ function repositionAll() {
 
 function positionDropdown(el, icon) {
     const rect = icon.getBoundingClientRect()
-    el.style.top = `${rect.bottom + 4}px`
-    el.style.left = `${Math.max(4, rect.right - 240)}px`
+    setStyle(el, 'top', `${rect.bottom + 4}px`)
+    setStyle(el, 'left', `${Math.max(4, rect.right - 240)}px`)
+}
+
+// Fields can move without any DOM mutation, scroll or resize (style/class
+// changes, CSS transitions, framework layout passes, e.g. Proxmox's ExtJS
+// login window re-centering). Track them every frame while icons exist;
+// rAF is paused automatically in background tabs.
+let trackingFrame = null
+
+function startTracking() {
+    if (trackingFrame !== null) {
+        return
+    }
+    const tick = () => {
+        if (icons.size === 0 && !dropdown) {
+            trackingFrame = null
+            return
+        }
+        repositionAll()
+        trackingFrame = requestAnimationFrame(tick)
+    }
+    trackingFrame = requestAnimationFrame(tick)
 }
 
 function closeDropdown() {
@@ -476,31 +527,29 @@ function renderUnlockForm(el, cred, entries, passwordField) {
     el.textContent = ''
     el.classList.remove('empty')
 
-    const form = document.createElement('form')
+    // Deliberately not a <form> with an <input type="password">: the browser's
+    // own password manager scans those (even inside our shadow root) and,
+    // once the user has typed into one, offers to "save the password" for
+    // the site. A text input masked with -webkit-text-security (Firefox 114+,
+    // Chromium) looks the same but is ignored by the password managers.
+    const form = document.createElement('div')
     form.className = 'unlock-form'
-    form.autocomplete = 'off'
 
     const label = document.createElement('div')
     label.className = 'unlock-label'
     label.textContent = `Unlock to fill ${cred.username}`
 
     const input = document.createElement('input')
-    // Start as type="text" so Firefox's saved-login autofill (which scans
-    // for type="password" fields as soon as they appear, even inside a
-    // shadow root) doesn't match this field against the page's saved
-    // password. Switched to "password" right after insertion, before the
-    // user can type.
     input.type = 'text'
+    input.className = 'masked'
     input.placeholder = 'Vault password'
-    input.name = 'pwdsafe-vault-password'
-    input.autocomplete = 'new-password'
+    input.autocomplete = 'off'
     input.setAttribute('autocorrect', 'off')
     input.setAttribute('autocapitalize', 'off')
+    input.setAttribute('data-lpignore', 'true')
+    input.setAttribute('data-1p-ignore', '')
+    input.setAttribute('data-bwignore', '')
     input.spellcheck = false
-    input.readOnly = true
-    input.addEventListener('focus', () => {
-        input.readOnly = false
-    }, { once: true })
 
     const error = document.createElement('div')
     error.className = 'unlock-error hidden'
@@ -511,7 +560,8 @@ function renderUnlockForm(el, cred, entries, passwordField) {
     cancelBtn.addEventListener('click', () => renderEntryList(el, entries, passwordField))
 
     const submitBtn = document.createElement('button')
-    submitBtn.type = 'submit'
+    submitBtn.type = 'button'
+    submitBtn.className = 'primary'
     submitBtn.textContent = 'Unlock'
 
     const actions = document.createElement('div')
@@ -524,22 +574,37 @@ function renderUnlockForm(el, cred, entries, passwordField) {
     if (dropdown) {
         positionDropdown(el, dropdown.anchorIcon)
     }
-    setTimeout(() => {
-        input.type = 'password'
-        input.focus()
-    }, 0)
+    setTimeout(() => input.focus(), 0)
 
-    form.addEventListener('submit', async (e) => {
-        e.preventDefault()
+    input.addEventListener('keydown', (e) => {
+        // Keep the page's own keyboard handlers out of it.
+        e.stopPropagation()
+        if (e.key === 'Enter') {
+            e.preventDefault()
+            submit()
+        } else if (e.key === 'Escape') {
+            e.preventDefault()
+            input.value = ''
+            closeDropdown()
+        }
+    })
+    submitBtn.addEventListener('click', () => submit())
+
+    async function submit() {
+        if (submitBtn.disabled) {
+            return
+        }
         submitBtn.disabled = true
         cancelBtn.disabled = true
         input.disabled = true
         error.classList.add('hidden')
 
         try {
+            const vaultPassword = input.value
+            input.value = ''
             const unlockResp = await browser.runtime.sendMessage({
                 type: 'accounts:unlock',
-                payload: { accountId: cred.accountId, vaultPassword: input.value },
+                payload: { accountId: cred.accountId, vaultPassword },
             })
             if (unlockResp.status !== 'ok') {
                 throw new Error('incorrect password')
@@ -561,10 +626,9 @@ function renderUnlockForm(el, cred, entries, passwordField) {
             submitBtn.disabled = false
             cancelBtn.disabled = false
             input.disabled = false
-            input.value = ''
             input.focus()
         }
-    })
+    }
 }
 
 function createIcon(anchorField, passwordField) {
@@ -581,9 +645,10 @@ function createIcon(anchorField, passwordField) {
         e.stopPropagation()
         toggleDropdown(passwordField, icon)
     })
+    icon.style.display = 'none' // repositionAll() shows it once the field is visible
     root.appendChild(icon)
-    positionIcon(anchorField, icon)
     icons.set(anchorField, { icon, passwordField })
+    startTracking()
 }
 
 let hasMatches = null
@@ -606,7 +671,13 @@ async function scan() {
         return
     }
 
-    const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible)
+    // Icons are created for every password field in the DOM, visible or not:
+    // pages often reveal their login form with only a style/class change
+    // (Proxmox's ExtJS window, fade-ins), which no childList mutation tells
+    // us about. Whether each icon is actually shown is decided per frame in
+    // repositionAll(), so hidden fields (e.g. noVNC's dormant credentials
+    // dialog) never get a visible icon.
+    const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'))
     const wantedAnchors = new Set()
 
     for (const passwordField of passwordInputs) {
@@ -616,7 +687,7 @@ async function scan() {
         }
 
         const usernameField = findUsernameField(passwordField)
-        if (usernameField && isVisible(usernameField)) {
+        if (usernameField) {
             wantedAnchors.add(usernameField)
             if (!icons.has(usernameField)) {
                 createIcon(usernameField, passwordField)
@@ -625,7 +696,7 @@ async function scan() {
     }
 
     for (const [anchor, { icon }] of icons) {
-        if (!document.contains(anchor) || !isVisible(anchor) || !wantedAnchors.has(anchor)) {
+        if (!document.contains(anchor) || !wantedAnchors.has(anchor)) {
             icon.remove()
             icons.delete(anchor)
             if (dropdown?.anchorIcon === icon) {
